@@ -1,424 +1,451 @@
-"""
-Freelance Client Audit & Proposal Mockup Studio
-================================================
-Port 8521 | Dark theme | Fully self-contained (no external DB)
-"""
-import sys
 import os
-import io
-
+import sqlite3
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import plotly.express as px
 import streamlit as st
 
-# Allow running from project root
-sys.path.insert(0, os.path.dirname(__file__))
-
-from src.sample_data import generate_messy_client_sample
-from src.auditor import run_data_health_audit
-from src.cleaner import auto_clean_dataframe
-from src.sql_sandbox import load_into_sqlite, run_sql_query
-from src.proposal import auto_detect_columns, build_proposal_metrics
-
-# ── Page config ──────────────────────────────────────────────────────────────
-st.set_page_config(
-    page_title="Client Audit & Proposal Studio",
-    page_icon="🔍",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
-
-# ── Custom CSS ────────────────────────────────────────────────────────────────
-st.markdown("""
-<style>
-  .kpi-card {
-    background: #1A1A2E; border: 1px solid #7C3AED;
-    border-radius: 12px; padding: 20px 24px; text-align: center;
-  }
-  .kpi-label { font-size: 0.85rem; color: #94A3B8; text-transform: uppercase; letter-spacing: 0.08em; }
-  .kpi-value { font-size: 2.0rem; font-weight: 700; color: #A78BFA; margin-top: 4px; }
-  .health-pill {
-    display: inline-block; padding: 4px 14px;
-    border-radius: 20px; font-weight: 600; font-size: 1rem;
-  }
-  .health-good  { background: #064e3b; color: #34d399; }
-  .health-warn  { background: #78350f; color: #fbbf24; }
-  .health-bad   { background: #7f1d1d; color: #f87171; }
-  .change-log-row { font-family: monospace; font-size: 0.82rem; }
-</style>
-""", unsafe_allow_html=True)
-
-# ── Session state ─────────────────────────────────────────────────────────────
-if "raw_df" not in st.session_state:
-    st.session_state.raw_df = None
-if "cleaned_df" not in st.session_state:
-    st.session_state.cleaned_df = None
-if "change_log_df" not in st.session_state:
-    st.session_state.change_log_df = None
-if "sqlite_conn" not in st.session_state:
-    st.session_state.sqlite_conn = None
-if "source_label" not in st.session_state:
-    st.session_state.source_label = None
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+SAMPLE_PATH = os.path.join(APP_DIR, "sample_messy.csv")
+DB_PATH = os.path.join(APP_DIR, "cleaned_data.db")
 
 
-# ── Sidebar: data ingestion ───────────────────────────────────────────────────
-with st.sidebar:
-    st.title("🔍 Client Audit Studio")
-    st.markdown("**Load data to begin**")
+# ---------- Helper Functions ----------
 
-    st.markdown("---")
+def load_uploaded_file(uploaded_file):
+    """Load CSV or multi-sheet XLSX into a DataFrame and sheet metadata."""
+    if uploaded_file is None:
+        return None, None
+    name = uploaded_file.name.lower()
+    if name.endswith(".csv"):
+        df = pd.read_csv(uploaded_file)
+        return df, ["CSV"]
+    if name.endswith(".xlsx"):
+        sheets = pd.read_excel(uploaded_file, sheet_name=None)
+        if len(sheets) == 1:
+            sheet_name = next(iter(sheets))
+            return sheets[sheet_name], [sheet_name]
+        frames = []
+        for sheet_name, sheet_df in sheets.items():
+            copy = sheet_df.copy()
+            copy["_source_sheet"] = sheet_name
+            frames.append(copy)
+        return pd.concat(frames, ignore_index=True), list(sheets.keys())
+    st.error("Unsupported file type. Please upload a .csv or .xlsx file.")
+    return None, None
 
-    # Messy sample button
-    if st.button("📂 Load Messy Client Sample", use_container_width=True):
-        st.session_state.raw_df = generate_messy_client_sample()
-        st.session_state.cleaned_df = None
-        st.session_state.change_log_df = None
-        st.session_state.sqlite_conn = None
-        st.session_state.source_label = "Messy Client Sample (Demo)"
-        st.success("Demo data loaded!")
 
-    st.markdown("**— or upload your own —**")
-
-    uploaded = st.file_uploader(
-        "Upload .csv or .xlsx",
-        type=["csv", "xlsx"],
-        help="Multi-sheet Excel: first sheet is used unless you pick one.",
+def try_parse_numeric(series):
+    """Attempt to parse a series (possibly with $ and commas) into numeric."""
+    if pd.api.types.is_numeric_dtype(series):
+        return series, True
+    cleaned = (
+        series.dropna()
+        .astype(str)
+        .str.strip()
+        .str.replace(r"[\$,\s]", "", regex=True)
+        .replace({"": np.nan, "nan": np.nan, "None": np.nan})
     )
+    if cleaned.empty:
+        return series, False
+    parsed = pd.to_numeric(cleaned, errors="coerce")
+    if parsed.notna().mean() >= 0.6:
+        full_cleaned = (
+            series.astype(str)
+            .str.strip()
+            .str.replace(r"[\$,\s]", "", regex=True)
+            .replace({"": np.nan, "nan": np.nan, "None": np.nan})
+        )
+        return pd.to_numeric(full_cleaned, errors="coerce"), True
+    return series, False
 
-    if uploaded is not None:
-        try:
-            if uploaded.name.endswith(".csv"):
-                df_upload = pd.read_csv(uploaded)
+
+def try_parse_dates(series):
+    """Attempt to parse a series with potentially mixed date formats."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series, True
+    non_null = series.dropna()
+    if non_null.empty:
+        return series, False
+    # Avoid parsing pure numbers as epoch timestamps
+    if pd.api.types.is_numeric_dtype(non_null):
+        return series, False
+    try:
+        parsed = pd.to_datetime(series, errors="coerce", format="mixed")
+    except TypeError:
+        parsed = pd.to_datetime(series, errors="coerce")
+    valid_ratio = parsed.notna().sum() / max(len(non_null), 1)
+    if valid_ratio >= 0.6:
+        return parsed, True
+    return series, False
+
+
+def audit_schema(df):
+    """Generate column-level health audit with types, nulls, duplicates, and IQR outliers."""
+    rows = []
+    for col in df.columns:
+        series = df[col]
+        dtype = str(series.dtype)
+        null_cnt = int(series.isna().sum())
+        null_pct = (null_cnt / max(len(df), 1)) * 100
+        dup_cnt = int(series.dropna().duplicated().sum())
+
+        outlier_cnt = 0
+        warning = "OK"
+        num_series, is_num = try_parse_numeric(series)
+        if is_num:
+            valid = num_series.dropna()
+            if len(valid) >= 4:
+                q1 = valid.quantile(0.25)
+                q3 = valid.quantile(0.75)
+                iqr = q3 - q1
+                if iqr > 0:
+                    lower = q1 - 1.5 * iqr
+                    upper = q3 + 1.5 * iqr
+                    outlier_cnt = int(((valid < lower) | (valid > upper)).sum())
+
+        warnings_list = []
+        if null_pct > 15:
+            warnings_list.append(f"High nulls ({null_pct:.1f}%)")
+        elif null_cnt > 0:
+            warnings_list.append(f"{null_cnt} nulls")
+        if outlier_cnt > 0:
+            warnings_list.append(f"{outlier_cnt} IQR outliers")
+        if dtype == "object" and is_num:
+            warnings_list.append("String-formatted numbers/currency")
+        if warnings_list:
+            warning = " | ".join(warnings_list)
+
+        rows.append(
+            {
+                "Column": col,
+                "Detected Type": dtype,
+                "Null Count": null_cnt,
+                "Null %": round(null_pct, 2),
+                "Value Duplicates": dup_cnt,
+                "Outliers (IQR)": outlier_cnt,
+                "Health / Warnings": warning,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def clean_data(df):
+    """Clean currency strings, mixed dates, exact duplicate rows, and nulls."""
+    df_clean = df.copy()
+    log = []
+
+    # 1. Strip whitespace on string columns
+    for col in df_clean.columns:
+        if df_clean[col].dtype == object:
+            df_clean[col] = df_clean[col].apply(
+                lambda x: x.strip() if isinstance(x, str) else x
+            )
+
+    # 2. Convert currency / numeric strings
+    for col in df_clean.columns:
+        if not pd.api.types.is_numeric_dtype(df_clean[col]):
+            parsed_num, ok = try_parse_numeric(df_clean[col])
+            if ok:
+                df_clean[col] = parsed_num
+                log.append(f"Converted `{col}` to numeric (stripped currency/formatting).")
+
+    # 3. Parse mixed date columns
+    for col in df_clean.columns:
+        if not pd.api.types.is_numeric_dtype(df_clean[col]) and not pd.api.types.is_datetime64_any_dtype(df_clean[col]):
+            parsed_dt, ok = try_parse_dates(df_clean[col])
+            if ok:
+                df_clean[col] = parsed_dt
+                log.append(f"Parsed `{col}` as standardized datetime.")
+
+    # 4. Drop exact duplicate rows
+    before_rows = len(df_clean)
+    df_clean = df_clean.drop_duplicates().reset_index(drop=True)
+    removed_dups = before_rows - len(df_clean)
+    if removed_dups > 0:
+        log.append(f"Removed {removed_dups} exact duplicate row(s).")
+
+    # 5. Impute nulls
+    for col in df_clean.columns:
+        nulls = int(df_clean[col].isna().sum())
+        if nulls > 0:
+            if pd.api.types.is_numeric_dtype(df_clean[col]):
+                med = df_clean[col].median()
+                fill_val = 0.0 if pd.isna(med) else med
+                df_clean[col] = df_clean[col].fillna(fill_val)
+                log.append(f"Filled {nulls} null(s) in `{col}` with median ({fill_val:,.2f}).")
+            elif pd.api.types.is_datetime64_any_dtype(df_clean[col]):
+                df_clean[col] = df_clean[col].ffill().bfill()
+                log.append(f"Filled {nulls} null(s) in `{col}` via forward/backward fill.")
             else:
-                xls = pd.ExcelFile(io.BytesIO(uploaded.read()))
-                sheet = st.selectbox("Select sheet", xls.sheet_names)
-                df_upload = pd.read_excel(xls, sheet_name=sheet)
+                mode_vals = df_clean[col].mode()
+                fill_val = mode_vals.iloc[0] if not mode_vals.empty else "Unknown"
+                df_clean[col] = df_clean[col].fillna(fill_val)
+                log.append(f"Filled {nulls} null(s) in `{col}` with '{fill_val}'.")
 
-            st.session_state.raw_df = df_upload
-            st.session_state.cleaned_df = None
-            st.session_state.change_log_df = None
-            st.session_state.sqlite_conn = None
-            st.session_state.source_label = uploaded.name
-            st.success(f"Loaded **{uploaded.name}** — {len(df_upload):,} rows")
-        except Exception as e:
-            st.error(f"Error reading file: {e}")
-
-    st.markdown("---")
-    if st.session_state.raw_df is not None:
-        st.info(f"**Source:** {st.session_state.source_label}\n\n"
-                f"**Rows:** {len(st.session_state.raw_df):,}  |  "
-                f"**Cols:** {len(st.session_state.raw_df.columns)}")
+    return df_clean, log
 
 
-# ── No data yet ───────────────────────────────────────────────────────────────
-if st.session_state.raw_df is None:
-    st.markdown("## 👈 Load data from the sidebar to get started")
-    st.info("Use **Load Messy Client Sample** to try the demo, or upload your own .csv / .xlsx file.")
-    st.stop()
+def detect_proposal_columns(df):
+    """Auto-detect date, category, revenue, and cost columns."""
+    date_col = None
+    for col in df.columns:
+        if pd.api.types.is_datetime64_any_dtype(df[col]):
+            date_col = col
+            break
+    if date_col is None:
+        for col in df.columns:
+            _, ok = try_parse_dates(df[col])
+            if ok:
+                date_col = col
+                break
 
-raw_df = st.session_state.raw_df
+    numeric_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
+    rev_col = None
+    cost_col = None
 
-# ── Tabs ──────────────────────────────────────────────────────────────────────
-tab1, tab2, tab3 = st.tabs([
-    "🏥 Data Health & Schema Audit",
-    "🔧 Auto-Cleaner & SQL Sandbox",
-    "📊 Client Proposal Mockup",
-])
+    for c in numeric_cols:
+        cl = c.lower()
+        if rev_col is None and any(k in cl for k in ["rev", "sales", "income", "amount", "price", "total"]):
+            rev_col = c
+        elif cost_col is None and any(k in cl for k in ["cost", "expense", "spend", "cogs", "fee"]):
+            cost_col = c
+
+    remaining_num = [c for c in numeric_cols if c not in (rev_col, cost_col)]
+    if rev_col is None and remaining_num:
+        rev_col = remaining_num.pop(0)
+    if cost_col is None and remaining_num:
+        cost_col = remaining_num.pop(0)
+
+    cat_col = None
+    for c in df.columns:
+        if c in (date_col, rev_col, cost_col):
+            continue
+        if df[c].dtype == object or pd.api.types.is_string_dtype(df[c]) or isinstance(df[c].dtype, pd.CategoricalDtype):
+            if df[c].nunique(dropna=True) <= max(20, int(0.5 * len(df))):
+                cat_col = c
+                break
+
+    return date_col, cat_col, rev_col, cost_col
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# TAB 1 — Data Health & Schema Audit
-# ════════════════════════════════════════════════════════════════════════════
-with tab1:
-    st.header("🏥 Data Health & Schema Audit")
-    st.caption(f"Source: **{st.session_state.source_label}**  •  {len(raw_df):,} rows × {len(raw_df.columns)} columns")
+# ---------- UI Entry Point ----------
 
-    audit = run_data_health_audit(raw_df)
-    score = audit["health_score_pct"]
+def main():
+    st.set_page_config(
+        page_title="Client Data Audit & Proposal Studio",
+        page_icon="📊",
+        layout="wide",
+    )
+    st.title("Client Data Audit & Proposal Mockup Engine")
+    st.caption("Upload any client CSV or multi-sheet Excel file, audit data health, auto-clean into SQLite, and generate an executive proposal mockup.")
 
-    # Health score pill
-    if score >= 75:
-        pill_class, label = "health-good", "HEALTHY"
-    elif score >= 45:
-        pill_class, label = "health-warn", "NEEDS REVIEW"
-    else:
-        pill_class, label = "health-bad", "POOR"
+    with st.sidebar:
+        st.header("Data Source")
+        uploaded_file = st.file_uploader("Upload .csv or .xlsx file", type=["csv", "xlsx"])
 
-    col_score, col_dup, col_out = st.columns(3)
-    with col_score:
-        st.markdown(f"""
-        <div class="kpi-card">
-          <div class="kpi-label">Overall Health Score</div>
-          <div class="kpi-value">{score}%</div>
-          <span class="health-pill {pill_class}">{label}</span>
-        </div>""", unsafe_allow_html=True)
-    with col_dup:
-        st.markdown(f"""
-        <div class="kpi-card">
-          <div class="kpi-label">Duplicate Rows</div>
-          <div class="kpi-value">{audit['duplicate_count']}</div>
-        </div>""", unsafe_allow_html=True)
-    with col_out:
-        st.markdown(f"""
-        <div class="kpi-card">
-          <div class="kpi-label">Outlier Warnings</div>
-          <div class="kpi-value">{len(audit['outlier_warnings'])}</div>
-        </div>""", unsafe_allow_html=True)
+        if st.button("Load Messy Client Sample", use_container_width=True):
+            if os.path.exists(SAMPLE_PATH):
+                sample_df = pd.read_csv(SAMPLE_PATH)
+                st.session_state["raw_df"] = sample_df
+                st.session_state["data_label"] = "sample_messy.csv"
+                st.session_state["sheets"] = ["CSV"]
+                st.session_state.pop("cleaned_df", None)
+                st.session_state.pop("clean_log", None)
+            else:
+                st.error(f"Sample file not found at {SAMPLE_PATH}")
 
-    st.markdown("---")
+    if uploaded_file is not None:
+        file_sig = f"{uploaded_file.name}:{uploaded_file.size}"
+        if st.session_state.get("uploaded_sig") != file_sig:
+            loaded_df, sheets = load_uploaded_file(uploaded_file)
+            if loaded_df is not None:
+                st.session_state["raw_df"] = loaded_df
+                st.session_state["data_label"] = uploaded_file.name
+                st.session_state["sheets"] = sheets
+                st.session_state["uploaded_sig"] = file_sig
+                st.session_state.pop("cleaned_df", None)
+                st.session_state.pop("clean_log", None)
 
-    # Schema table
-    st.subheader("📋 Column Schema & Null Profile")
-    schema_df = audit["schema_df"]
-    st.dataframe(
-        schema_df.style.background_gradient(
-            subset=["Null %"], cmap="RdYlGn_r", vmin=0, vmax=100
-        ),
-        use_container_width=True,
-        height=min(400, 55 + 35 * len(schema_df)),
+    df = st.session_state.get("raw_df")
+    if df is None:
+        st.info("Upload a `.csv` / `.xlsx` file in the sidebar or click **Load Messy Client Sample** to begin.")
+        st.stop()
+
+    with st.sidebar:
+        st.success(f"Loaded: **{st.session_state.get('data_label', 'dataset')}**")
+        st.write(f"Rows: `{len(df):,}` | Columns: `{len(df.columns)}`")
+        sheets = st.session_state.get("sheets") or []
+        if len(sheets) > 1:
+            st.write(f"Merged sheets ({len(sheets)}): {', '.join(sheets)}")
+
+    # ---------- Main Tabs ----------
+
+    tab1, tab2, tab3 = st.tabs(
+        [
+            "1. Automated Data Health & Schema Audit",
+            "2. One-Click Auto-Cleaner & SQL Sandbox",
+            "3. Client Proposal Mockup",
+        ]
     )
 
-    # Null heatmap
-    st.subheader("🌡️ Null Value Heatmap")
-    null_matrix = raw_df.isna().astype(int)
-    if null_matrix.values.sum() == 0:
-        st.success("✅ No null values found in the dataset.")
-    else:
-        fig_null = px.imshow(
-            null_matrix.T,
-            color_continuous_scale=["#1A1A2E", "#7C3AED"],
-            labels=dict(x="Row Index", y="Column", color="Is Null"),
-            title="Null Value Map (purple = null)",
-            aspect="auto",
-        )
-        fig_null.update_layout(
-            height=max(250, 40 * len(raw_df.columns)),
-            plot_bgcolor="#0F0F1A",
-            paper_bgcolor="#0F0F1A",
-            font_color="#E2E8F0",
-        )
-        st.plotly_chart(fig_null, use_container_width=True)
+    with tab1:
+        st.subheader("Automated Data Health & Schema Audit")
+        exact_dups = int(df.duplicated().sum())
+        total_nulls = int(df.isna().sum().sum())
+        audit_df = audit_schema(df)
+        total_outliers = int(audit_df["Outliers (IQR)"].sum())
 
-    # Outlier details
-    if audit["outlier_warnings"]:
-        st.subheader("⚠️ Outlier Warnings (IQR Method)")
-        for w in audit["outlier_warnings"]:
-            with st.expander(f"Column: **{w['column']}** — {w['outlier_count']} outlier(s)"):
-                st.markdown(f"- **IQR fences:** [{w['lower_fence']}, {w['upper_fence']}]")
-                st.markdown(f"- **Outlier values:** {w['outlier_values']}")
-    else:
-        st.success("✅ No IQR-based outliers detected in numeric columns.")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Rows", f"{len(df):,}")
+        m2.metric("Columns", f"{len(df.columns)}")
+        m3.metric("Exact Duplicate Rows", f"{exact_dups:,}")
+        m4.metric("Total Null Cells", f"{total_nulls:,}")
 
-    # Raw data preview
-    with st.expander("👁 Raw Data Preview"):
-        st.dataframe(raw_df, use_container_width=True)
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# TAB 2 — Auto-Cleaner & SQL Sandbox
-# ════════════════════════════════════════════════════════════════════════════
-with tab2:
-    st.header("🔧 Auto-Cleaner & SQL Sandbox")
-
-    if st.button("⚡ Run Auto-Cleaner", type="primary", use_container_width=True):
-        with st.spinner("Cleaning data…"):
-            cleaned, change_log = auto_clean_dataframe(raw_df)
-            st.session_state.cleaned_df = cleaned
-            st.session_state.change_log_df = change_log
-            st.session_state.sqlite_conn = load_into_sqlite(cleaned)
-        st.success("✅ Data cleaned and loaded into SQLite sandbox!")
-
-    if st.session_state.cleaned_df is not None:
-        cleaned_df = st.session_state.cleaned_df
-        change_log_df = st.session_state.change_log_df
-
-        # Before / after stats
-        col_b, col_a = st.columns(2)
-        with col_b:
-            st.markdown("**Before Cleaning**")
-            st.metric("Rows", len(raw_df))
-            st.metric("Nulls", int(raw_df.isna().sum().sum()))
-            st.metric("Duplicates", int(raw_df.duplicated().sum()))
-        with col_a:
-            st.markdown("**After Cleaning**")
-            st.metric("Rows", len(cleaned_df), delta=len(cleaned_df) - len(raw_df))
-            st.metric("Nulls", int(cleaned_df.isna().sum().sum()))
-            st.metric("Duplicates", int(cleaned_df.duplicated().sum()))
-
-        # Change log
-        st.subheader("📝 Change Log")
-        if not change_log_df.empty:
-            st.dataframe(change_log_df, use_container_width=True)
-        else:
-            st.info("No transformations were applied.")
-
-        # Cleaned data preview
-        st.subheader("✅ Cleaned Data Preview")
-        st.dataframe(cleaned_df, use_container_width=True)
-
-        # SQL Sandbox
-        st.markdown("---")
-        st.subheader("🗃️ Live SQL Sandbox")
-        st.caption("Query the cleaned data as `client_data` table in SQLite")
-
-        default_sql = "SELECT * FROM client_data LIMIT 10"
-        sql_query = st.text_area("Enter SQL:", value=default_sql, height=100)
-
-        if st.button("▶ Run Query", type="primary"):
-            try:
-                result_df = run_sql_query(st.session_state.sqlite_conn, sql_query)
-                st.success(f"Query returned **{len(result_df):,}** row(s)")
-                st.dataframe(result_df, use_container_width=True)
-            except ValueError as e:
-                st.error(str(e))
-
-        # Quick example queries
-        with st.expander("💡 Example Queries"):
-            st.code("SELECT category, COUNT(*) AS n, SUM(revenue) AS total_revenue FROM client_data GROUP BY category ORDER BY total_revenue DESC", language="sql")
-            st.code("SELECT * FROM client_data WHERE revenue > (SELECT AVG(revenue) FROM client_data)", language="sql")
-            st.code("SELECT region, AVG(revenue) AS avg_revenue, AVG(units) AS avg_units FROM client_data GROUP BY region", language="sql")
-    else:
-        st.info("👆 Click **Run Auto-Cleaner** to repair data and enable the SQL sandbox.")
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# TAB 3 — Client Proposal Mockup
-# ════════════════════════════════════════════════════════════════════════════
-with tab3:
-    st.header("📊 Client Proposal Mockup")
-
-    # Use cleaned data if available, else raw
-    proposal_df = st.session_state.cleaned_df if st.session_state.cleaned_df is not None else raw_df
-
-    if st.session_state.cleaned_df is None:
-        st.info("💡 Run the **Auto-Cleaner** first for best results. Using raw data for preview.")
-
-    detected = auto_detect_columns(proposal_df)
-    date_col = detected["date_col"]
-    cat_col  = detected["cat_col"]
-    num_col  = detected["num_col"]
-
-    # Let user override column selection
-    with st.expander("⚙️ Column Detection Override", expanded=False):
-        all_cols = ["(none)"] + list(proposal_df.columns)
-        date_sel = st.selectbox("Date column", all_cols, index=all_cols.index(date_col) if date_col in all_cols else 0)
-        cat_sel  = st.selectbox("Category column", all_cols, index=all_cols.index(cat_col) if cat_col in all_cols else 0)
-        num_sel  = st.selectbox("Numeric / Revenue column", all_cols, index=all_cols.index(num_col) if num_col in all_cols else 0)
-        date_col = None if date_sel == "(none)" else date_sel
-        cat_col  = None if cat_sel  == "(none)" else cat_sel
-        num_col  = None if num_sel  == "(none)" else num_sel
-
-    kpi_dict, trend_df, pareto_df = build_proposal_metrics(proposal_df, date_col, cat_col, num_col)
-
-    # ---- 3-KPI Banner ----
-    st.subheader("📌 Executive KPI Banner")
-    k1, k2, k3 = st.columns(3)
-    with k1:
-        st.markdown(f"""
-        <div class="kpi-card">
-          <div class="kpi-label">Total Revenue</div>
-          <div class="kpi-value">${kpi_dict['total_revenue']:,.2f}</div>
-        </div>""", unsafe_allow_html=True)
-    with k2:
-        st.markdown(f"""
-        <div class="kpi-card">
-          <div class="kpi-label">Record Count</div>
-          <div class="kpi-value">{kpi_dict['record_count']:,}</div>
-        </div>""", unsafe_allow_html=True)
-    with k3:
-        st.markdown(f"""
-        <div class="kpi-card">
-          <div class="kpi-label">Top Category</div>
-          <div class="kpi-value" style="font-size:1.4rem">{kpi_dict['top_category']}</div>
-        </div>""", unsafe_allow_html=True)
-
-    st.markdown("---")
-
-    chart_col1, chart_col2 = st.columns([1, 1])
-
-    # ---- Trend Chart ----
-    with chart_col1:
-        st.subheader("📈 Revenue Trend Over Time")
-        if trend_df.empty or len(trend_df) < 2:
-            st.info("Not enough time-series data for a trend chart. Ensure a date column is detected.")
-        else:
-            fig_trend = go.Figure()
-            fig_trend.add_trace(go.Scatter(
-                x=trend_df["Period"],
-                y=trend_df["Value"],
-                mode="lines+markers",
-                name="Revenue",
-                line=dict(color="#7C3AED", width=2.5),
-                marker=dict(size=7, color="#A78BFA"),
-                fill="tozeroy",
-                fillcolor="rgba(124,58,237,0.12)",
-            ))
-            fig_trend.update_layout(
-                height=350,
-                plot_bgcolor="#0F0F1A",
-                paper_bgcolor="#0F0F1A",
-                font_color="#E2E8F0",
-                xaxis=dict(gridcolor="#1E293B", title=date_col or "Period"),
-                yaxis=dict(gridcolor="#1E293B", title=num_col or "Value"),
-                margin=dict(l=10, r=10, t=30, b=10),
+        if exact_dups > 0 or total_outliers > 0 or total_nulls > 0:
+            st.warning(
+                f"Health Summary: {exact_dups} duplicate row(s), {total_nulls} missing cell(s), and {total_outliers} IQR outlier(s) detected."
             )
-            st.plotly_chart(fig_trend, use_container_width=True)
-
-    # ---- Pareto Chart ----
-    with chart_col2:
-        st.subheader("📊 80/20 Pareto — Category Concentration")
-        if pareto_df.empty:
-            st.info("No category column detected for Pareto analysis.")
         else:
-            fig_pareto = go.Figure()
-            fig_pareto.add_trace(go.Bar(
-                x=pareto_df["Category"],
-                y=pareto_df["Value"],
-                name=num_col or "Value",
-                marker_color="#7C3AED",
-                opacity=0.85,
-            ))
-            fig_pareto.add_trace(go.Scatter(
-                x=pareto_df["Category"],
-                y=pareto_df["Cumulative %"],
-                name="Cumulative %",
-                yaxis="y2",
-                mode="lines+markers",
-                line=dict(color="#F59E0B", width=2),
-                marker=dict(size=6),
-            ))
-            # 80% reference line
-            fig_pareto.add_hline(
-                y=80, yref="y2", line_dash="dot",
-                line_color="#34D399", annotation_text="80%",
-                annotation_position="top right",
-            )
-            fig_pareto.update_layout(
-                height=350,
-                plot_bgcolor="#0F0F1A",
-                paper_bgcolor="#0F0F1A",
-                font_color="#E2E8F0",
-                xaxis=dict(gridcolor="#1E293B", title=cat_col or "Category"),
-                yaxis=dict(gridcolor="#1E293B", title=num_col or "Value"),
-                yaxis2=dict(
-                    title="Cumulative %",
-                    overlaying="y",
-                    side="right",
-                    range=[0, 110],
-                    gridcolor="#1E293B",
-                    ticksuffix="%",
-                ),
-                legend=dict(orientation="h", y=1.12),
-                margin=dict(l=10, r=60, t=30, b=10),
-                barmode="overlay",
-            )
-            st.plotly_chart(fig_pareto, use_container_width=True)
+            st.success("No missing values, exact duplicates, or IQR outliers detected.")
 
-    # ---- Column detection summary ----
-    with st.expander("🔎 Auto-Detected Column Mapping"):
-        st.json({
-            "date_column": date_col,
-            "category_column": cat_col,
-            "numeric_column": num_col,
-        })
+        st.dataframe(audit_df, use_container_width=True, hide_index=True)
+        with st.expander("Raw Data Preview (first 50 rows)"):
+            st.dataframe(df.head(50), use_container_width=True)
+
+    with tab2:
+        st.subheader("One-Click Auto-Cleaner & SQL Sandbox")
+        if st.button("Auto-Clean Data & Load into SQLite", type="primary"):
+            cleaned_df, clean_log = clean_data(df)
+            st.session_state["cleaned_df"] = cleaned_df
+            st.session_state["clean_log"] = clean_log
+
+            # Store ISO dates as text in SQLite for clean SQL querying
+            sql_df = cleaned_df.copy()
+            for col in sql_df.columns:
+                if pd.api.types.is_datetime64_any_dtype(sql_df[col]):
+                    sql_df[col] = sql_df[col].dt.strftime("%Y-%m-%d")
+
+            conn = sqlite3.connect(DB_PATH)
+            sql_df.to_sql("client_data", conn, if_exists="replace", index=False)
+            conn.close()
+            st.success("Data cleaned and loaded into SQLite table `client_data`!")
+
+        if "cleaned_df" in st.session_state:
+            cleaned_df = st.session_state["cleaned_df"]
+            clean_log = st.session_state.get("clean_log", [])
+
+            if clean_log:
+                with st.expander("Cleaning Actions Applied", expanded=True):
+                    for item in clean_log:
+                        st.markdown(f"- {item}")
+
+            st.write("### Cleaned Data Preview")
+            st.dataframe(cleaned_df.head(25), use_container_width=True)
+
+            st.write("### Live SQL Sandbox (`client_data`)")
+            default_sql = "SELECT * FROM client_data LIMIT 20;"
+            sql_query = st.text_area("SQL Query", value=default_sql, height=110)
+            if st.button("Run SQL Query"):
+                try:
+                    conn = sqlite3.connect(DB_PATH)
+                    result_df = pd.read_sql_query(sql_query, conn)
+                    conn.close()
+                    st.dataframe(result_df, use_container_width=True)
+                except Exception as exc:
+                    st.error(f"SQL Error: {exc}")
+        else:
+            st.info("Click **Auto-Clean Data & Load into SQLite** above to repair the dataset and unlock the SQL sandbox.")
+
+    with tab3:
+        st.subheader("Client Proposal Mockup")
+        if "cleaned_df" not in st.session_state:
+            st.info("Run **Auto-Clean Data & Load into SQLite** in Tab 2 first so currency, dates, and duplicates are normalized.")
+        else:
+            clean_df = st.session_state["cleaned_df"]
+            auto_date, auto_cat, auto_rev, auto_cost = detect_proposal_columns(clean_df)
+
+            all_cols = ["(None)"] + list(clean_df.columns)
+            with st.expander("Auto-Detected Column Mapping (adjust if needed)", expanded=False):
+                c1, c2, c3, c4 = st.columns(4)
+                date_col = c1.selectbox("Date Column", all_cols, index=all_cols.index(auto_date) if auto_date in all_cols else 0)
+                cat_col = c2.selectbox("Category Column", all_cols, index=all_cols.index(auto_cat) if auto_cat in all_cols else 0)
+                rev_col = c3.selectbox("Revenue Column", all_cols, index=all_cols.index(auto_rev) if auto_rev in all_cols else 0)
+                cost_col = c4.selectbox("Cost Column", all_cols, index=all_cols.index(auto_cost) if auto_cost in all_cols else 0)
+
+            date_col = None if date_col == "(None)" else date_col
+            cat_col = None if cat_col == "(None)" else cat_col
+            rev_col = None if rev_col == "(None)" else rev_col
+            cost_col = None if cost_col == "(None)" else cost_col
+
+            # 3-KPI Banner
+            total_rev = float(clean_df[rev_col].sum()) if rev_col and pd.api.types.is_numeric_dtype(clean_df[rev_col]) else None
+            total_cost = float(clean_df[cost_col].sum()) if cost_col and pd.api.types.is_numeric_dtype(clean_df[cost_col]) else None
+            net_margin = (total_rev - total_cost) if (total_rev is not None and total_cost is not None) else None
+
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Total Revenue", f"${total_rev:,.2f}" if total_rev is not None else "N/A")
+            k2.metric("Total Cost", f"${total_cost:,.2f}" if total_cost is not None else "N/A")
+            if net_margin is not None and total_rev:
+                margin_pct = (net_margin / total_rev) * 100
+                k3.metric("Gross Profit", f"${net_margin:,.2f}", delta=f"{margin_pct:.1f}% margin")
+            else:
+                k3.metric("Gross Profit", f"${net_margin:,.2f}" if net_margin is not None else "N/A")
+
+            chart_left, chart_right = st.columns(2)
+
+            with chart_left:
+                if date_col and rev_col:
+                    trend_df = clean_df[[date_col, rev_col]].dropna().copy()
+                    trend_df[date_col] = pd.to_datetime(trend_df[date_col], errors="coerce")
+                    trend_df = trend_df.dropna().groupby(date_col, as_index=False)[rev_col].sum().sort_values(date_col)
+                    fig_trend = px.line(
+                        trend_df,
+                        x=date_col,
+                        y=rev_col,
+                        markers=True,
+                        title=f"{rev_col} Trend Over Time",
+                    )
+                    st.plotly_chart(fig_trend, use_container_width=True)
+                else:
+                    st.info("Need both a Date column and a Revenue column to render the trend chart.")
+
+            with chart_right:
+                if cat_col and rev_col:
+                    pareto_df = (
+                        clean_df.groupby(cat_col, as_index=False)[rev_col]
+                        .sum()
+                        .sort_values(by=rev_col, ascending=False)
+                    )
+                    total_sum = pareto_df[rev_col].sum()
+                    if total_sum > 0:
+                        pareto_df["Cumulative %"] = (pareto_df[rev_col].cumsum() / total_sum) * 100
+                    else:
+                        pareto_df["Cumulative %"] = 0.0
+
+                    fig_pareto = make_subplots(specs=[[{"secondary_y": True}]])
+                    fig_pareto.add_trace(
+                        go.Bar(x=pareto_df[cat_col], y=pareto_df[rev_col], name=rev_col),
+                        secondary_y=False,
+                    )
+                    fig_pareto.add_trace(
+                        go.Scatter(
+                            x=pareto_df[cat_col],
+                            y=pareto_df["Cumulative %"],
+                            mode="lines+markers",
+                            name="Cumulative %",
+                        ),
+                        secondary_y=True,
+                    )
+                    fig_pareto.add_hline(y=80, line_dash="dash", line_color="red", secondary_y=True)
+                    fig_pareto.update_layout(title=f"80/20 Pareto Concentration by {cat_col}")
+                    fig_pareto.update_yaxes(title_text=rev_col, secondary_y=False)
+                    fig_pareto.update_yaxes(title_text="Cumulative %", range=[0, 105], secondary_y=True)
+                    st.plotly_chart(fig_pareto, use_container_width=True)
+                else:
+                    st.info("Need both a Category column and a Revenue column to render the Pareto chart.")
+
+if __name__ == '__main__':
+    main()

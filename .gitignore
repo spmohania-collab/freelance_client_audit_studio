@@ -6,8 +6,6 @@ __pycache__/
 venv/
 *.log
 logs/
-*.db
-*.sqlite
 .DS_Store
 Thumbs.db
 dist/

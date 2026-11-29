@@ -1,0 +1,11 @@
+Date,Category,Revenue,Cost,Notes
+"2023-01-15","Consulting","$1,200","$800","First project"
+"15/02/2023","Consulting","$1,500","$900",""
+"2023/03/20","Support","$800","$500","Follow-up"
+"2023-04-05","Consulting","$1,100","$700","Duplicate"
+"2023-04-05","Consulting","$1,100","$700","Duplicate"
+"2023-05-10","Support","","$400","Missing revenue"
+"2023-06-01","Development","$2,500","$1,500",""
+"June 15, 2023","Development","$2,200","$1,300","Mixed date format"
+"2023-07-20","Support","$900","","Missing cost"
+"2023-08-25","Consulting","$1,300","$850",""
